@@ -33,6 +33,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -2037,6 +2038,65 @@ func TestQueryAsString(t *testing.T) {
 	query = queryAsString(longSql, longBv, false, false, parser)
 	want = "Sql: \"select * from test_table_loooooooooooooooooooooooooooooooooooong\", BindVars: {bv1: \"type:INT64 value:\\\"1111111111\\\"\"bv2: \"type:INT64 value:\\\"2222222222\\\"\"bv3: \"type:INT64 value:\\\"3333333333\\\"\"bv4: \"type:INT64 value:\\\"4444444444\\\"\"}"
 	assert.Equal(t, want, query)
+}
+
+func TestQueryAsStringBindVariableUTF8Truncation(t *testing.T) {
+	const sql = "select 1"
+	const prefix = "Sql: \"select 1\", "
+	parser, err := sqlparser.New(sqlparser.Options{
+		MySQLServerVersion: config.DefaultMySQLVersion,
+	})
+	require.NoError(t, err)
+
+	for _, char := range []string{"é", "界", "😀"} {
+		t.Run(char, func(t *testing.T) {
+			bindVars := map[string]*querypb.BindVariable{
+				"bv": sqltypes.StringBindVariable("prefix" + char + strings.Repeat("x", 40)),
+			}
+			full := queryAsString(sql, bindVars, false, false, parser)
+			bv := strings.TrimPrefix(full, prefix)
+			start := strings.Index(bv, char)
+			require.Positive(t, start, "formatted bind variable must contain the rune")
+
+			for offset := -1; offset <= len(char)+1; offset++ {
+				cut := start + offset
+				maxLen := cut + len(sqlparser.TruncationText) + 1
+				parser.SetTruncateErrLen(maxLen)
+				wantCut := cut
+				if offset > 0 && offset < len(char) {
+					wantCut = start
+				}
+				got := queryAsString(sql, bindVars, false, true, parser)
+				assert.Equal(t, prefix+bv[:wantCut]+" "+sqlparser.TruncationText, got, "offset %d", offset)
+				assert.True(t, utf8.ValidString(got), "offset %d", offset)
+				assert.LessOrEqual(t, len(strings.TrimPrefix(got, prefix)), maxLen)
+			}
+			parser.SetTruncateErrLen(12)
+			assert.Equal(t, prefix+sqlparser.TruncationText, queryAsString(sql, bindVars, false, true, parser))
+			parser.SetTruncateErrLen(len(bv))
+			assert.Equal(t, full, queryAsString(sql, bindVars, false, true, parser))
+			parser.SetTruncateErrLen(0)
+			assert.Equal(t, full, queryAsString(sql, bindVars, false, true, parser))
+		})
+	}
+}
+
+func TestQueryAsStringBindVariableInvalidUTF8(t *testing.T) {
+	const sql = "select 1"
+	const prefix = "Sql: \"select 1\", "
+	parser, err := sqlparser.New(sqlparser.Options{
+		MySQLServerVersion: config.DefaultMySQLVersion,
+	})
+	require.NoError(t, err)
+
+	key := "prefix" + strings.Repeat("\x80", 20)
+	bindVars := map[string]*querypb.BindVariable{key: sqltypes.Int64BindVariable(1)}
+	bv := strings.TrimPrefix(queryAsString(sql, bindVars, false, false, parser), prefix)
+	start := strings.Index(bv, key)
+	require.NotEqual(t, -1, start)
+	cut := start + len("prefix") + 10
+	parser.SetTruncateErrLen(cut + len(sqlparser.TruncationText) + 1)
+	assert.Equal(t, prefix+bv[:cut]+" "+sqlparser.TruncationText, queryAsString(sql, bindVars, false, true, parser))
 }
 
 // testLogState holds the shared mutable state for testLogHandler instances.

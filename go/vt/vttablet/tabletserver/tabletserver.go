@@ -32,6 +32,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"vitess.io/vitess/go/acl"
 	"vitess.io/vitess/go/mysql"
@@ -2515,7 +2516,17 @@ func queryAsString(sql string, bindVariables map[string]*querypb.BindVariable, s
 		if maxLen <= 12 {
 			bv = sqlparser.TruncationText
 		} else {
-			bv = bv[:maxLen-(len(sqlparser.TruncationText)+1)] + " " + sqlparser.TruncationText
+			cut := maxLen - (len(sqlparser.TruncationText) + 1)
+			// Move the cut back only if it splits a valid UTF-8 rune.
+			// Bound the search so malformed input cannot shrink the prefix arbitrarily.
+			start := cut
+			for start > 0 && cut-start < utf8.UTFMax-1 && !utf8.RuneStart(bv[start]) {
+				start--
+			}
+			if _, size := utf8.DecodeRuneInString(bv[start:]); size > cut-start && start < cut {
+				cut = start
+			}
+			bv = bv[:cut] + " " + sqlparser.TruncationText
 		}
 	}
 
